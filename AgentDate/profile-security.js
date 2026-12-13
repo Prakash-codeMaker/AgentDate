@@ -79,11 +79,11 @@ async function fetchPublicProfile(url, fetchImpl = globalThis.fetch) {
   });
 
   if (!response.ok) {
-    throw new Error(`Profile returned ${response.status}`);
+    throw new Error(\`Profile returned \${response.status}\`);
   }
 
   const contentType = response.headers.get('content-type') || '';
-  if (!/^text\\/html(?:\\s*;|$)/i.test(contentType)) {
+  if (!/^text\/html(?:\s*;|$)/i.test(contentType)) {
     throw new Error('Profile endpoint did not return HTML');
   }
 
