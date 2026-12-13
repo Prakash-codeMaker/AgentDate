@@ -2,6 +2,10 @@ const express = require("express");
 const cors = require("cors");
 const path = require("path");
 const crypto = require("crypto");
+const {
+  validatePublicProfileUrl,
+  fetchPublicProfile
+} = require("./profile-security");
 
 const app = express();
 app.use(cors());
@@ -19,10 +23,6 @@ const VOCAB = {
   culture: ["food","travel","music","art","fashion","film","books","history","lifestyle","culture"],
   social: ["community","collaborate","team","people","network","social","volunteer"]
 };
-
-function cleanUrl(value) {
-  try { return new URL(value); } catch { return null; }
-}
 
 function signalCount(text) {
   const low = String(text || "").toLowerCase();
@@ -241,30 +241,18 @@ app.post("/api/analyze", async (req,res) => {
   const { linkedin, instagram } = req.body || {};
   if (!linkedin || !instagram) return res.status(400).json({ error:"Both public URLs are required." });
 
-  const li = cleanUrl(linkedin);
-  const ig = cleanUrl(instagram);
-  if (!li || !/^https?:$/.test(li.protocol) || !li.hostname.toLowerCase().endsWith("linkedin.com")) {
-    return res.status(400).json({ error:"Use a public linkedin.com profile URL." });
-  }
-  if (!ig || !/^https?:$/.test(ig.protocol) || ig.hostname.toLowerCase() !== "instagram.com" && !ig.hostname.toLowerCase().endsWith(".instagram.com")) {
-    return res.status(400).json({ error:"Use a public instagram.com profile URL." });
-  }
-
-  async function read(url) {
-    const response = await fetch(url, {
-      redirect:"follow",
-      headers:{
-        "User-Agent":"Mozilla/5.0 AgentDate public-profile reader",
-        "Accept-Language":"en-US,en;q=0.9"
-      }
-    });
-    if (!response.ok) throw new Error(`Profile returned ${response.status}`);
-    const html = await response.text();
-    return { html, text:extractText(html), title:titleFrom(html) };
-  }
+  const li = validatePublicProfileUrl(linkedin, "linkedin");
+  const ig = validatePublicProfileUrl(instagram, "instagram");
+  if (!li) return res.status(400).json({ error:"Use an HTTPS linkedin.com profile URL." });
+  if (!ig) return res.status(400).json({ error:"Use an HTTPS instagram.com profile URL." });
 
   try {
-    const [liPage, igPage] = await Promise.all([read(linkedin), read(instagram)]);
+    const [liHtml, igHtml] = await Promise.all([
+      fetchPublicProfile(li),
+      fetchPublicProfile(ig)
+    ]);
+    const liPage = { html:liHtml, text:extractText(liHtml), title:titleFrom(liHtml) };
+    const igPage = { html:igHtml, text:extractText(igHtml), title:titleFrom(igHtml) };
     const combined = `${liPage.title} ${liPage.text} ${igPage.title} ${igPage.text}`;
     const scores = signalCount(combined);
     const interests = scores.slice(0,6).map(x => x.key);
@@ -291,14 +279,13 @@ app.post("/api/analyze", async (req,res) => {
       evidence,
       confidence,
       sourceStatus:{linkedin:"read",instagram:"read"},
-      sources:{linkedin,instagram},
+      sources:{linkedin:li.toString(),instagram:ig.toString()},
       inferenceNote:"Interests and traits are model inferences from the supplied public-page text, not verified biographical facts."
     });
   } catch (error) {
     return res.status(422).json({
-      error:"One or both public profile pages blocked server-side access. No source bypass was attempted. Use the 25-agent showcase for the challenge demo, or connect an authorized browser extraction provider such as Apify/Browserless."
+      error:"One or both public profile pages could not be safely retrieved. Redirects, oversized responses and unsupported content types are rejected. Use the canonical public HTTPS profile URLs."
     });
   }
 });
-
 module.exports = app;
