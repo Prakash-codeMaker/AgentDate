@@ -23,12 +23,8 @@ function validatePublicProfileUrl(value, platform) {
     return null;
   }
 
-  // Only canonical HTTPS profile hosts are accepted. Exact host matching
-  // prevents suffix tricks such as "evil-linkedin.com".
   if (url.protocol !== 'https:') return null;
   if (!allowedHosts.has(url.hostname.toLowerCase())) return null;
-
-  // User-info and non-standard ports are unnecessary for public profile URLs.
   if (url.username || url.password || url.port) return null;
 
   url.hash = '';
@@ -68,7 +64,6 @@ async function fetchPublicProfile(url, fetchImpl = globalThis.fetch) {
   }
 
   const response = await fetchImpl(url.toString(), {
-    // Never follow an attacker-controlled redirect to an internal destination.
     redirect: 'error',
     signal: AbortSignal.timeout(PROFILE_FETCH_TIMEOUT_MS),
     headers: {
@@ -79,7 +74,7 @@ async function fetchPublicProfile(url, fetchImpl = globalThis.fetch) {
   });
 
   if (!response.ok) {
-    throw new Error(\`Profile returned \${response.status}\`);
+    throw new Error('Profile returned ' + response.status);
   }
 
   const contentType = response.headers.get('content-type') || '';
