@@ -15,7 +15,7 @@ app.use((req, res, next) => {
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   next();
 });
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: "1mb", inflate: false }));
 app.use(express.static(path.join(__dirname, "public")));
 
 const PEOPLE = require("./data/people.json");
