@@ -99,6 +99,23 @@ test('date and ranking endpoints still accept valid bounded input', async () => 
   assert.equal(rankings.payload.results.length, 1);
 });
 
+test('rejects compressed JSON bodies without crashing the server', async () => {
+  const response = await fetch(`${baseUrl}/api/date`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Encoding': 'gzip'
+    },
+    body: JSON.stringify({ people: [profile(1), profile(2)], history: [] })
+  });
+
+  assert.equal(response.status, 415);
+
+  const health = await fetch(`${baseUrl}/api/health`);
+  assert.equal(health.status, 200);
+  assert.equal((await health.json()).ok, true);
+});
+
 test('sets baseline browser security headers and does not grant cross-origin access', async () => {
   const response = await fetch(`${baseUrl}/api/health`, {
     headers: { Origin: 'https://untrusted.example' }
