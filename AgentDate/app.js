@@ -1,5 +1,4 @@
 const express = require("express");
-const cors = require("cors");
 const path = require("path");
 const crypto = require("crypto");
 const {
@@ -8,11 +7,108 @@ const {
 } = require("./profile-security");
 
 const app = express();
-app.use(cors());
-app.use(express.json({ limit: "1mb" }));
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  next();
+});
+app.use(express.json({ limit: "1mb", inflate: false }));
 app.use(express.static(path.join(__dirname, "public")));
 
 const PEOPLE = require("./data/people.json");
+const MAX_PEOPLE = 100;
+const MAX_HISTORY = 500;
+const MAX_SIGNALS_PER_PERSON = 30;
+const MAX_SIGNAL_LENGTH = 64;
+const MAX_ID_LENGTH = 64;
+const MAX_PROFILE_ANALYSES_IN_FLIGHT = 4;
+let activeProfileAnalyses = 0;
+
+function normalizeId(value) {
+  if (typeof value === "string") {
+    const normalized = value.trim();
+    return normalized && normalized.length <= MAX_ID_LENGTH ? normalized : null;
+  }
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+}
+
+function normalizeText(value, maxLength = 160) {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim();
+  return normalized && normalized.length <= maxLength ? normalized : null;
+}
+
+function normalizeSignals(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_SIGNALS_PER_PERSON) return null;
+
+  const normalized = [];
+  for (const signal of value) {
+    const item = normalizeText(signal, MAX_SIGNAL_LENGTH);
+    if (!item) return null;
+    normalized.push(item);
+  }
+  return normalized;
+}
+
+function normalizePool(input) {
+  if (!Array.isArray(input) || input.length < 2 || input.length > MAX_PEOPLE) return null;
+
+  const ids = new Set();
+  const pool = [];
+  for (const profile of input) {
+    if (!profile || typeof profile !== "object" || Array.isArray(profile)) return null;
+
+    const id = normalizeId(profile.id);
+    const name = normalizeText(profile.name, 100);
+    const city = normalizeText(profile.city, 100);
+    const role = normalizeText(profile.role, 120);
+    const interests = normalizeSignals(profile.interests);
+    const traits = normalizeSignals(profile.traits);
+    if (id === null || !name || !city || !role || interests === null || traits === null) return null;
+
+    const idKey = String(id);
+    if (ids.has(idKey)) return null;
+    ids.add(idKey);
+    pool.push({ id, name, city, role, interests, traits });
+  }
+  return pool;
+}
+
+function normalizeHistory(input) {
+  if (!Array.isArray(input) || input.length > MAX_HISTORY) return null;
+
+  const history = [];
+  for (const item of input) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const aId = normalizeId(item.aId);
+    const bId = normalizeId(item.bId);
+    const score = item.score;
+    if (aId === null || bId === null || String(aId) === String(bId) ||
+        typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 100) {
+      return null;
+    }
+    history.push({ aId, bId, score });
+  }
+  return history;
+}
+
+function pairKey(aId, bId) {
+  return JSON.stringify([String(aId), String(bId)].sort());
+}
+
+function buildHistoryScoreMap(history) {
+  const scores = new Map();
+  for (const item of history) {
+    const key = pairKey(item.aId, item.bId);
+    const prior = scores.get(key);
+    if (prior === undefined || item.score > prior) scores.set(key, item.score);
+  }
+  return scores;
+}
 
 const VOCAB = {
   technology: ["ai","software","developer","engineering","javascript","python","web","product","startup","technology","automation","coding","data","machine learning","saas"],
@@ -176,14 +272,21 @@ app.get("/api/people", (req,res) => {
 });
 
 app.post("/api/date", (req,res) => {
-  const pool = Array.isArray(req.body?.people) ? req.body.people : PEOPLE;
-  const history = Array.isArray(req.body?.history) ? req.body.history : [];
-  if (pool.length < 2) return res.status(400).json({ error:"At least two agents are required." });
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const pool = normalizePool(body.people ?? PEOPLE);
+  const history = normalizeHistory(body.history ?? []);
+  if (!pool) {
+    return res.status(400).json({ error:"Provide between 2 and 100 valid, uniquely identified profiles." });
+  }
+  if (!history) {
+    return res.status(400).json({ error:"History must contain no more than 500 valid date records." });
+  }
 
+  const priorPairs = new Set(history.map(item => pairKey(item.aId, item.bId)));
   const candidates = [];
   for (let i=0;i<pool.length;i++) {
     for (let j=i+1;j<pool.length;j++) {
-      if (!pairExists(history, pool[i].id, pool[j].id)) {
+      if (!priorPairs.has(pairKey(pool[i].id, pool[j].id))) {
         const s = scorePair(pool[i], pool[j]);
         candidates.push({ a:pool[i], b:pool[j], s });
       }
@@ -196,25 +299,48 @@ app.post("/api/date", (req,res) => {
 });
 
 app.post("/api/date/specific", (req,res) => {
-  const pool = Array.isArray(req.body?.people) ? req.body.people : PEOPLE;
-  const history = Array.isArray(req.body?.history) ? req.body.history : [];
-  const a = pool.find(x => String(x.id) === String(req.body?.aId));
-  const b = pool.find(x => String(x.id) === String(req.body?.bId));
-  if (!a || !b || a.id === b.id) return res.status(400).json({error:"Invalid agent pair."});
-  const past = history.find(d => pairExists([d], a.id, b.id));
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const pool = normalizePool(body.people ?? PEOPLE);
+  const history = normalizeHistory(body.history ?? []);
+  if (!pool) {
+    return res.status(400).json({ error:"Provide between 2 and 100 valid, uniquely identified profiles." });
+  }
+  if (!history) {
+    return res.status(400).json({ error:"History must contain no more than 500 valid date records." });
+  }
+
+  const aId = normalizeId(body.aId);
+  const bId = normalizeId(body.bId);
+  const a = aId === null ? null : pool.find(x => String(x.id) === String(aId));
+  const b = bId === null ? null : pool.find(x => String(x.id) === String(bId));
+  if (!a || !b || String(a.id) === String(b.id)) {
+    return res.status(400).json({error:"Invalid agent pair."});
+  }
+
+  const past = history.find(item => pairKey(item.aId, item.bId) === pairKey(a.id, b.id));
   return res.json(makeDate(a,b,past ? past.score * 0.05 : 0));
 });
 
 app.post("/api/rankings", (req,res) => {
-  const pool = Array.isArray(req.body?.people) ? req.body.people : PEOPLE;
-  const history = Array.isArray(req.body?.history) ? req.body.history : [];
-  const subject = pool.find(x => String(x.id) === String(req.body?.subjectId)) || pool[0];
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const pool = normalizePool(body.people ?? PEOPLE);
+  const history = normalizeHistory(body.history ?? []);
+  if (!pool) {
+    return res.status(400).json({ error:"Provide between 2 and 100 valid, uniquely identified profiles." });
+  }
+  if (!history) {
+    return res.status(400).json({ error:"History must contain no more than 500 valid date records." });
+  }
+
+  const subjectId = normalizeId(body.subjectId);
+  const subject = (subjectId === null ? null : pool.find(x => String(x.id) === String(subjectId))) || pool[0];
+  const historyScores = buildHistoryScoreMap(history);
 
   const results = pool
-    .filter(x => x.id !== subject.id)
+    .filter(x => String(x.id) !== String(subject.id))
     .map(x => {
-      const prior = history.filter(d => pairExists([d], subject.id, x.id));
-      const boost = prior.length ? Math.max(...prior.map(d => Math.max(0, (d.score - 60) * 0.16))) : 0;
+      const priorScore = historyScores.get(pairKey(subject.id, x.id));
+      const boost = priorScore === undefined ? 0 : Math.max(0, (priorScore - 60) * 0.16);
       const s = scorePair(subject, x, boost);
       const reason = s.sharedInterests.length
         ? `Shared ${s.sharedInterests.slice(0,2).join(" + ")}`
@@ -246,6 +372,12 @@ app.post("/api/analyze", async (req,res) => {
   if (!li) return res.status(400).json({ error:"Use an HTTPS linkedin.com profile URL." });
   if (!ig) return res.status(400).json({ error:"Use an HTTPS instagram.com profile URL." });
 
+  if (activeProfileAnalyses >= MAX_PROFILE_ANALYSES_IN_FLIGHT) {
+    res.setHeader("Retry-After", "10");
+    return res.status(429).json({ error:"Profile analysis is busy. Try again shortly." });
+  }
+
+  activeProfileAnalyses += 1;
   try {
     const [liHtml, igHtml] = await Promise.all([
       fetchPublicProfile(li),
@@ -286,6 +418,8 @@ app.post("/api/analyze", async (req,res) => {
     return res.status(422).json({
       error:"One or both public profile pages could not be safely retrieved. Redirects, oversized responses and unsupported content types are rejected. Use the canonical public HTTPS profile URLs."
     });
+  } finally {
+    activeProfileAnalyses -= 1;
   }
 });
 module.exports = app;
